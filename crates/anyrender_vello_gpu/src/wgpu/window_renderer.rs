@@ -229,17 +229,23 @@ impl WindowRenderer for VelloGpuWindowRenderer {
         spawn_init(async move {
             let device_handle = match existing_device_handle {
                 Some(device_handle) => device_handle,
-                None => DeviceHandle::new_from_compatible_surface(
-                    instance,
-                    Some(&surface),
-                    extra_features,
-                    override_limits,
-                )
-                .await
-                .expect("Error creating DeviceHandle"),
+                // LEONTIQ PATCH：優先用 Vulkan；沒有 Vulkan 而退回 OpenGL ES 時達不到 WebGPU 的預設要求，
+                // 改以 WebGL2 等級重試（貼圖上限放寬到能容納手機螢幕）
+                None => match DeviceHandle::new_from_compatible_surface(instance.clone(), Some(&surface), extra_features, override_limits).await {
+                    Ok(handle) => handle,
+                    Err(_) => DeviceHandle::new_from_compatible_surface(
+                        instance,
+                        Some(&surface),
+                        extra_features,
+                        Some(wgpu::Limits { max_texture_dimension_2d: 8192, ..wgpu::Limits::downlevel_webgl2_defaults() }),
+                    )
+                    .await
+                    .expect("Error creating DeviceHandle"),
+                },
             };
 
             let adapter = &device_handle.adapter;
+            { let i = adapter.get_info(); println!("[gpu] backend={:?} name={} driver={}", i.backend, i.name, i.driver_info); } // LEONTIQ PATCH
             let caps = surface.get_capabilities(adapter);
             let mut alpha_modes = caps.alpha_modes;
 
@@ -299,7 +305,7 @@ impl WindowRenderer for VelloGpuWindowRenderer {
                     formats: vec![DEFAULT_TEXTURE_FORMAT],
                     width,
                     height,
-                    present_mode: PresentMode::AutoVsync,
+                    present_mode: if std::env::var_os("VSYNC").is_some() { PresentMode::AutoVsync } else { PresentMode::AutoNoVsync },
                     desired_maximum_frame_latency,
                     alpha_mode: composite_alpha_mode,
                     view_formats: vec![],
@@ -485,7 +491,8 @@ impl WindowRenderer for VelloGpuWindowRenderer {
 
         render_surface
             .device()
-            .poll(wgpu::PollType::wait_indefinitely())
+            // LEONTIQ PATCH：不等 GPU 畫完，讓 CPU 先準備下一幀；`GPUWAIT` 可還原成原本的行為
+            .poll(if std::env::var_os("GPUWAIT").is_some() { wgpu::PollType::wait_indefinitely() } else { wgpu::PollType::Poll })
             .unwrap();
 
         timer.record_time("wait");
